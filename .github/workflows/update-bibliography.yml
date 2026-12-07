@@ -2,7 +2,10 @@ name: Update bibliography
 
 on:
   schedule:
-    - cron: "0 8 * * 1" # every Monday at 08:00 UTC
+    # Every Monday at 03:23 UTC. Kept off the top of the hour and out of working
+    # hours: GitHub queues scheduled runs when Actions is busy, and at 08:00 UTC
+    # they were starting 7-13 hours late.
+    - cron: "23 3 * * 1"
   workflow_dispatch:
 
 permissions:

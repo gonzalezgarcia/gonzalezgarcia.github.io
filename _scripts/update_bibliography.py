@@ -12,12 +12,27 @@ the same conventions used when adding entries by hand:
   content negotiation (the same thing `curl -LH "Accept: application/x-bibtex"
   https://doi.org/<DOI>` gives you), with `abstract` (from Crossref, cleaned
   of JATS tags) and `html` (the DOI's resolved landing page) added.
-- When a tracked preprint is linked by Crossref to a published version
-  (relation.is-preprint-of / has-preprint, checked from both sides since
-  publishers don't always deposit both directions), the preprint entry is
+- When a tracked preprint turns out to be published, the preprint entry is
   removed from preprints.bib and the published version is added to
-  papers.bib instead, reusing the preprint's abstract if the publisher
-  didn't deposit one.
+  papers.bib instead (if it isn't there already), reusing the preprint's
+  abstract if the publisher didn't deposit one. "Published" means one of:
+    * a DOI link: Crossref's relation.is-preprint-of / has-preprint (checked
+      from both sides since publishers don't always deposit both
+      directions), bioRxiv's own `published` field, or the "peer-reviewed
+      publication DOI" authors can set on an OSF-hosted preprint (PsyArXiv
+      etc.);
+    * or, for a new paper from ORCID with no such link, a title match
+      (near-identical after normalising case/punctuation/accents, plus at
+      least one shared author) against any title the preprint has had --
+      the bib's copy and the latest version's, since titles often change
+      between preprint versions.
+  A new paper that only shares its first author and most co-authors with a
+  tracked preprint (and its title words appear in the preprint's title or
+  abstract) is NOT treated as the same work -- the same team often has
+  several related preprints -- it's only flagged in the run summary.
+- A new version of a tracked OSF-hosted preprint (same DOI apart from the
+  _vN suffix) isn't added as a second entry; it's flagged so the existing
+  entry can be updated by hand.
 - Preprints on other known servers (PREPRINT_SERVERS, matched by DOI prefix,
   e.g. PsyArXiv) go into preprints.bib with `journal` set to the server name
   plus the same award badge. A DOI Crossref types as posted-content/preprint
@@ -48,6 +63,7 @@ Run manually with `python3 _scripts/update_bibliography.py`, or via the
 SUMMARY_FILE to also write a markdown run summary (used for the PR body).
 """
 
+import difflib
 import json
 import os
 import re
@@ -145,6 +161,9 @@ PREPRINT_SERVERS = {
     "10.20944": "Preprints.org",
     "10.36227": "TechRxiv",
 }
+# Servers hosted on OSF, whose API exposes the latest version's title and the
+# author-entered DOI of the peer-reviewed publication.
+OSF_PREFIXES = {"10.31234", "10.31219", "10.31235"}
 # Publishers whose Crossref "posted-content/preprint" records are filed as
 # papers here (eLife reviewed preprints).
 PAPER_LIKE_POSTED_CONTENT_PREFIXES = {"10.7554"}
@@ -258,6 +277,18 @@ def biorxiv_details(doi):
     if not collection:
         return None
     return collection[-1]  # latest version
+
+
+def base_doi(doi):
+    """Drop an OSF-style version suffix: 10.31234/osf.io/abcde_v2 -> .../abcde."""
+    return re.sub(r"_v\d+$", "", doi)
+
+
+def osf_preprint(doi):
+    """Attributes of the latest version of an OSF-hosted preprint, or None."""
+    osf_id = base_doi(doi).rsplit("/", 1)[-1]
+    data = get_json(f"https://api.osf.io/v2/preprints/{osf_id}/", label=f"OSF {doi}")
+    return ((data or {}).get("data") or {}).get("attributes")
 
 
 def clean_jats(text):
@@ -520,15 +551,166 @@ def find_citekeys(content):
     return set(re.findall(r"@\w+\{\s*([^,\s]+)\s*,", content))
 
 
+BIB_ENTRY_START = re.compile(r"@\w+\s*\{")
+
+
+def iter_bib_entries(content):
+    """Yield the full text of each @type{...} entry, matching braces, so
+    hand-formatted entries (indented closing brace, `@type {key`, tabs) are
+    found too."""
+    pos = 0
+    while True:
+        m = BIB_ENTRY_START.search(content, pos)
+        if not m:
+            return
+        depth = 0
+        for i in range(m.end() - 1, len(content)):
+            if content[i] == "{":
+                depth += 1
+            elif content[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    yield content[m.start() : i + 1]
+                    pos = i + 1
+                    break
+        else:
+            return  # unbalanced braces: stop rather than guess
+
+
+def bib_field(entry_text, name):
+    """Value of a {braced} field of one entry, or "" if absent."""
+    m = re.search(rf"(?im)^[ \t]*{re.escape(name)}\s*=\s*\{{", entry_text)
+    if not m:
+        return ""
+    depth, i = 1, m.end()
+    while i < len(entry_text) and depth:
+        if entry_text[i] == "{":
+            depth += 1
+        elif entry_text[i] == "}":
+            depth -= 1
+        i += 1
+    return entry_text[m.end() : i - 1].strip()
+
+
 def find_preprint_doi_entries(content):
     """Return [(doi, full_entry_text)] for each entry in preprints.bib."""
     entries = []
-    for m in re.finditer(r"@\w+\s*\{[^@]*?\n\}\n?", content, re.DOTALL):
-        entry_text = m.group(0)
-        doi_m = re.search(r"doi\s*=\s*\{([^}]*)\}", entry_text, re.IGNORECASE)
-        if doi_m:
-            entries.append((normalize_doi(doi_m.group(1)), entry_text))
+    for entry_text in iter_bib_entries(content):
+        doi = bib_field(entry_text, "doi")
+        if doi:
+            entries.append((normalize_doi(doi), entry_text))
     return entries
+
+
+# --- Matching a new paper to the preprint it came from ----------------------
+
+LATEX_ACCENT = re.compile(r"\\[`'^\"~=.uvHtcdbk]\s*")
+STOPWORDS = {
+    "the", "and", "for", "from", "with", "into", "onto", "via", "its", "their",
+    "are", "is", "was", "were", "how", "what", "when", "why", "does", "not",
+    "but", "than", "that", "this", "these", "those", "through", "during",
+    "between", "across", "over", "under", "about", "while", "after", "before",
+}
+
+
+def plain_text(text):
+    """Lowercase ASCII words only: drops LaTeX accents, braces, diacritics."""
+    text = LATEX_ACCENT.sub("", text or "").replace("\\i", "i")
+    return " ".join(re.findall(r"[a-z0-9]+", strip_diacritics(text).lower()))
+
+
+def surname(name):
+    """'González-García*, Carlos' / 'Carlos González-García' -> 'gonzalezgarcia'."""
+    name = name.strip().strip(",").strip()
+    last = name.split(",")[0] if "," in name else (name.split() or [""])[-1]
+    return plain_text(last).replace(" ", "")
+
+
+def bib_surnames(author_field):
+    names = re.split(r"\s+and\s+", author_field or "")
+    return [s for s in (surname(n) for n in names) if s]
+
+
+def crossref_surnames(msg):
+    families = [a.get("family", "") for a in (msg or {}).get("author", [])]
+    return [s for s in (plain_text(f).replace(" ", "") for f in families) if s]
+
+
+def crossref_title(msg):
+    return ((msg or {}).get("title") or [""])[0]
+
+
+def titles_match(a, b):
+    a, b = plain_text(a), plain_text(b)
+    return bool(a and b) and difflib.SequenceMatcher(None, a, b).ratio() >= 0.9
+
+
+def content_words(text):
+    words = set()
+    for w in plain_text(text).split():
+        if len(w) < 3 or w in STOPWORDS:
+            continue
+        words.add(w[:-1] if len(w) > 4 and w.endswith("s") else w)
+    return words
+
+
+def preprint_records(preprints_content):
+    """What we know about each tracked preprint: the published DOIs that
+    Crossref / bioRxiv / OSF link it to, and every title it has had (the bib's
+    copy plus the latest version's, since titles change between versions)."""
+    records = []
+    for doi, entry_text in find_preprint_doi_entries(preprints_content):
+        bib_title = bib_field(entry_text, "title")
+        titles = [bib_title]
+        msg = crossref_work(doi)
+        published = related_dois(msg, "is-preprint-of")
+        titles.append(crossref_title(msg))
+        if doi_prefix(doi) in OSF_PREFIXES:
+            osf = osf_preprint(doi) or {}
+            titles.append(osf.get("title") or "")
+            article_doi = normalize_doi(osf.get("doi") or "")
+            if article_doi and doi_prefix(article_doi) not in OSF_PREFIXES:
+                published.append(article_doi)
+        else:
+            details = biorxiv_details(doi) or {}
+            titles.append(details.get("title") or "")
+            if details.get("published") and details["published"] != "NA":
+                published.append(normalize_doi(details["published"]))
+        records.append({
+            "doi": doi,
+            "entry_text": entry_text,
+            "title": bib_title,
+            "titles": [t for t in dict.fromkeys(titles) if t],
+            "published": list(dict.fromkeys(published)),
+            "authors": bib_surnames(bib_field(entry_text, "author")),
+            "text": f"{bib_title} {bib_field(entry_text, 'abstract')}",
+        })
+    return records
+
+
+def same_title(paper_msg, record):
+    """The paper has (nearly) the title of some version of the preprint, and
+    they share an author: confident enough to replace the preprint."""
+    title = crossref_title(paper_msg)
+    shared = set(crossref_surnames(paper_msg)) & set(record["authors"])
+    return bool(shared) and any(titles_match(title, t) for t in record["titles"])
+
+
+def same_team_and_topic(paper_msg, record):
+    """Same first author, mostly the same co-authors, and the paper's title
+    words show up in the preprint's title/abstract. Often the same work under
+    a new title -- but just as often a sibling study, so this only flags."""
+    paper_authors = crossref_surnames(paper_msg)
+    pre_authors = record["authors"]
+    if not paper_authors or not pre_authors or paper_authors[0] != pre_authors[0]:
+        return False
+    a, b = set(paper_authors), set(pre_authors)
+    if len(a & b) / len(a | b) < 0.6:
+        return False
+    title_words = content_words(crossref_title(paper_msg))
+    if not title_words:
+        return False
+    return len(title_words & content_words(record["text"])) / len(title_words) >= 0.5
 
 
 def main():
@@ -567,22 +749,29 @@ def _run(summarize):
     flagged_for_abstract = []
     flagged_for_topics = []
     flagged_for_review = []
+    possible_preprints = []  # (new paper key, paper title, preprint record)
 
-    # 1. Migrate any tracked preprint that Crossref now links to a published version.
-    for preprint_doi, entry_text in find_preprint_doi_entries(preprints_content):
-        msg = crossref_work(preprint_doi)
-        published_doi = next(iter(related_dois(msg, "is-preprint-of")), None)
-        if not published_doi or published_doi in tracked_dois:
+    # 1. Migrate any tracked preprint that Crossref, bioRxiv or OSF now links
+    #    to a published version; drop it if that version is already in papers.bib.
+    remaining_preprints = []
+    for record in preprint_records(preprints_content):
+        preprint_doi, entry_text = record["doi"], record["entry_text"]
+        published_doi = next(iter(record["published"]), None)
+        if not published_doi:
+            remaining_preprints.append(record)
             continue
-        old_abstract_m = re.search(
-            r"abstract\s*=\s*\{([^}]*)\}", entry_text, re.IGNORECASE
-        )
-        fallback_abstract = old_abstract_m.group(1) if old_abstract_m else None
+        if published_doi in tracked_dois:
+            preprints_content = preprints_content.replace(entry_text, "")
+            summarize(f"Removed preprint {preprint_doi}: its published version {published_doi} is already in papers.bib")
+            continue
         summarize(f"Migrating preprint {preprint_doi} -> published {published_doi}")
         result = build_paper_entry(
-            published_doi, taken_keys, fallback_abstract=fallback_abstract
+            published_doi,
+            taken_keys,
+            fallback_abstract=bib_field(entry_text, "abstract") or None,
         )
         if not result:
+            remaining_preprints.append(record)
             continue
         key, entry, needs_pdf, needs_abstract, needs_topics = result
         new_paper_entries.append(entry)
@@ -611,6 +800,18 @@ def _run(summarize):
 
     candidates = [d for d in orcid_dois if d not in seen_dois and d not in tracked_dois]
 
+    # A new version of a tracked OSF preprint (abcde_v3 when the bib has
+    # abcde_v1) would otherwise come in as a duplicate entry.
+    tracked_bases = {base_doi(r["doi"]): r["doi"] for r in remaining_preprints}
+    for doi in list(candidates):
+        if base_doi(doi) != doi and base_doi(doi) in tracked_bases:
+            candidates.remove(doi)
+            seen_dois.add(doi)
+            flagged_for_review.append(
+                (doi, f"new version of tracked preprint {tracked_bases[base_doi(doi)]} "
+                      "-- update that entry's doi/url (and title/abstract if they changed) by hand")
+            )
+
     # Papers first, so a same-run preprint+published pair doesn't add both.
     def classify(doi):
         details = biorxiv_details(doi)
@@ -627,9 +828,24 @@ def _run(summarize):
     for doi, (kind, msg) in classified.items():
         if kind != "paper":
             continue
-        preprint_sibling = next(iter(related_dois(msg, "has-preprint")), None)
-        result = build_paper_entry(doi, taken_keys, crossref_msg=msg)
+        preprint_siblings = related_dois(msg, "has-preprint")
+        sibling_bases = {base_doi(d) for d in preprint_siblings}
+        superseded = [r for r in remaining_preprints if base_doi(r["doi"]) in sibling_bases]
+        reason = "Crossref links them"
+        if not superseded:
+            superseded = [r for r in remaining_preprints if same_title(msg, r)]
+            reason = "same title"
+        related = [] if superseded else [
+            r for r in remaining_preprints if same_team_and_topic(msg, r)
+        ]
+        fallback_abstract = (
+            bib_field(superseded[0]["entry_text"], "abstract") or None if superseded else None
+        )
+        result = build_paper_entry(
+            doi, taken_keys, crossref_msg=msg, fallback_abstract=fallback_abstract
+        )
         seen_dois.add(doi)
+        seen_dois.update(preprint_siblings)
         if not result:
             flagged_for_review.append((doi, "could not fetch BibTeX"))
             continue
@@ -642,12 +858,12 @@ def _run(summarize):
         if needs_topics:
             flagged_for_topics.append(key)
         tracked_dois.add(doi)
-        if preprint_sibling:
-            seen_dois.add(preprint_sibling)
-            for pre_doi, entry_text in find_preprint_doi_entries(preprints_content):
-                if pre_doi == preprint_sibling:
-                    preprints_content = preprints_content.replace(entry_text, "")
-                    summarize(f"Removed superseded preprint {pre_doi} (now published as {doi})")
+        for record in superseded:
+            preprints_content = preprints_content.replace(record["entry_text"], "")
+            remaining_preprints.remove(record)
+            summarize(f"Removed superseded preprint {record['doi']} (now published as {doi}; {reason})")
+        for record in related:
+            possible_preprints.append((key, crossref_title(msg), record))
 
     for doi, (kind, details) in classified.items():
         if kind != "preprint" or doi in seen_dois:
@@ -732,6 +948,14 @@ def _run(summarize):
         summarize("Needs manual review (not added automatically):")
         for doi, reason in flagged_for_review:
             summarize(f"  - {doi}: {reason}")
+    if possible_preprints:
+        summarize(
+            "Possibly a published version of a tracked preprint (same authors, "
+            "different title, no DOI link) -- the preprint was kept; delete it by "
+            "hand only if it really is the same work:"
+        )
+        for key, paper_title, record in possible_preprints:
+            summarize(f'  - {key} "{paper_title}" vs preprint {record["doi"]} "{record["title"]}"')
 
 
 def _write_if_changed(new_paper_entries, new_preprint_entries, papers_content, preprints_content):
