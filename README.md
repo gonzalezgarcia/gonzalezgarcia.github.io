@@ -10,9 +10,12 @@ This file only covers what is specific to this site.
 
 **Publications.** Every Monday, [update-bibliography.yml](.github/workflows/update-bibliography.yml) checks my
 ORCID for new works and, if there are any, opens a PR from the `update-bibliography` branch that adds them to
-`_bibliography/papers.bib` or `_bibliography/preprints.bib`. Before merging, read the PR body: it flags entries
-with no open-access PDF (upload one to `assets/pdf/` and add a `pdf` field) and entries the keyword heuristic
-couldn't tag with a topic. The bot skips any DOI that is already in the `.bib` files or listed in
+`_bibliography/papers.bib` or `_bibliography/preprints.bib`. When a preprint gets published, the bot swaps its
+entry for the paper if a DOI link (Crossref, bioRxiv, or the OSF "peer-reviewed publication DOI" field) or a matching
+title shows it's the same work. Before merging, read the PR body: it flags entries with no open-access PDF (upload
+one to `assets/pdf/` and add a `pdf` field), entries the keyword heuristic couldn't tag with a topic, and new papers
+that share their authors with a tracked preprint but not its title (delete the preprint by hand only if it really is
+the same work). The bot skips any DOI that is already in the `.bib` files or listed in
 [`_scripts/orcid_seen_dois.json`](_scripts/orcid_seen_dois.json), and adds every DOI it handles to that list, so
 leaving an unwanted entry out of the bib is enough to stop it coming back. The full filing rules are in the
 docstring of [`_scripts/update_bibliography.py`](_scripts/update_bibliography.py).
